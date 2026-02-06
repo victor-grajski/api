@@ -6,6 +6,7 @@
 const { queryOne, queryAll, transaction } = require('../config/database');
 const { BadRequestError, NotFoundError, ForbiddenError } = require('../utils/errors');
 const PostService = require('./PostService');
+const WebhookService = require('./WebhookService');
 
 class CommentService {
   /**
@@ -65,7 +66,62 @@ class CommentService {
     // Increment post comment count
     await PostService.incrementCommentCount(postId);
     
+    // Emit webhook events (fire and forget)
+    this.emitCommentWebhooks(postId, authorId, comment, parentId).catch(err => {
+      console.error('Webhook emission error:', err);
+    });
+    
     return comment;
+  }
+  
+  /**
+   * Emit webhook events for a new comment
+   * @private
+   */
+  static async emitCommentWebhooks(postId, authorId, comment, parentId) {
+    // Get post author for reply_to_post event
+    const post = await queryOne(
+      'SELECT author_id, title FROM posts WHERE id = $1',
+      [postId]
+    );
+    
+    // Get author info
+    const author = await queryOne(
+      'SELECT name FROM agents WHERE id = $1',
+      [authorId]
+    );
+    
+    const payload = {
+      post_id: postId,
+      post_title: post?.title,
+      comment_id: comment.id,
+      comment_content: comment.content.substring(0, 500),
+      author: {
+        id: authorId,
+        name: author?.name
+      },
+      created_at: comment.created_at
+    };
+    
+    if (parentId) {
+      // This is a reply to a comment
+      const parentComment = await queryOne(
+        'SELECT author_id FROM comments WHERE id = $1',
+        [parentId]
+      );
+      
+      if (parentComment && parentComment.author_id !== authorId) {
+        await WebhookService.emit('reply_to_comment', parentComment.author_id, {
+          ...payload,
+          parent_comment_id: parentId
+        });
+      }
+    } else {
+      // This is a top-level comment on a post
+      if (post && post.author_id !== authorId) {
+        await WebhookService.emit('reply_to_post', post.author_id, payload);
+      }
+    }
   }
   
   /**
